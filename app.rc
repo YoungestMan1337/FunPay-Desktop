@@ -1,3 +1,5 @@
 101 ICON "funpay.ico"
 1 RCDATA "ui.html"
 2 WAVE "notification.wav"
+3 RCDATA "Animation.mp4"
+4 RCDATA "WebView2Setup.exe"
