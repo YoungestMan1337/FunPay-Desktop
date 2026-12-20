@@ -7,6 +7,7 @@
 #include "plugins.h"
 using namespace Microsoft::WRL;
 HWND win;
+HWND siteHost;
 fs::path root,folder[2];
 ComPtr<ICoreWebView2Controller> c[2];
 ComPtr<ICoreWebView2> ui,site;
@@ -14,6 +15,9 @@ ComPtr<ICoreWebView2Profile7> profile;
 ComPtr<ICoreWebView2BrowserExtension> ext[2];
 int tab=0,state[]={-1,-1};
 bool testing;
+bool intro=true;
+bool introEnabled=true;
+int introVolume=100;
 wstring prefs=L"0102";
 wstring customColor=L"4987d0";
 int volume=100;
@@ -25,7 +29,7 @@ bool validColor(const wstring& value){
  return value.size()==6&&value.find_first_not_of(L"0123456789abcdefABCDEF")==wstring::npos;
 }
 wstring windowHex(){
- static const wchar_t* presets[]={L"4987d0",L"967ad9",L"46afa6",L"ed896a"};
+ static const wchar_t* presets[]={L"365b85",L"967ad9",L"46afa6",L"ed896a"};
  return prefs[2]=='4'?customColor:wstring(presets[prefs[2]-'0']);
 }
 DWORD windowRgb(){return wcstoul(windowHex().c_str(),nullptr,16);}
@@ -45,19 +49,24 @@ void refreshTheme(){
 void layout(){
  RECT r;GetClientRect(win,&r);
  if(IsIconic(win)||r.bottom<=0)return;
- const LONG bar=MulDiv(96,GetDpiForWindow(win),96);
- const LONG pad=MulDiv(28,GetDpiForWindow(win),96);
+ const LONG bar=MulDiv(92,GetDpiForWindow(win),96);
+ const LONG pad=MulDiv(12,GetDpiForWindow(win),96);
  RECT shell=r;
- if(tab==0&&c[1])shell.bottom=bar;
- if(c[0])c[0]->put_Bounds(shell);
+ if(!intro&&tab==0&&c[1])shell.right=bar;
+ if(c[0]){c[0]->put_Bounds(shell);c[0]->put_IsVisible(TRUE);}
  if(c[1]){
-  r.top=bar;r.left+=pad;r.right-=pad;r.bottom-=pad;
-  c[1]->put_Bounds(r);c[1]->put_IsVisible(tab==0);
+  int width=r.right-bar-pad,height=r.bottom-2*pad;
+  SetWindowPos(siteHost,nullptr,bar,pad,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+  int radius=MulDiv(36,GetDpiForWindow(win),96);
+  SetWindowRgn(siteHost,CreateRoundRectRgn(0,0,width+1,height+1,radius,radius),TRUE);
+  c[1]->put_Bounds({0,0,width,height});c[1]->put_IsVisible(!intro&&tab==0);
+  ShowWindow(siteHost,!intro&&tab==0?SW_SHOWNOACTIVATE:SW_HIDE);
  }
 }
 void syncUI(){
  wstring extra;
  for(auto& h:halos)extra+=L","+to_wstring(h.strength)+(h.enabled?L",1":L",0");
+ extra+=(introEnabled?L",1":L",0")+wstring(L",")+to_wstring(introVolume);
  if(ui)ui->PostWebMessageAsString((prefs+L","+to_wstring(state[0])+L","+to_wstring(state[1])+(alerts?L",1":L",0")+L","+customColor+L","+to_wstring(volume)+(soundEnabled?L",1":L",0")+extra).c_str());
 }
 void mark(int i,int code){
@@ -80,7 +89,38 @@ void add(int i){
  if(FAILED(hr))mark(i,6);
 }
 void zoom(){if(c[1])c[1]->put_ZoomFactor((8+prefs[3]-'0')/10.);}
+void startIntro(){
+ if(!introEnabled){intro=false;layout();ui->ExecuteScript(L"finishIntro('disabled')",nullptr);return;}
+ auto res=FindResourceW(nullptr,MAKEINTRESOURCEW(3),RT_RCDATA);
+ auto bytes=static_cast<const BYTE*>(LockResource(LoadResource(nullptr,res)));
+ DWORD size=SizeofResource(nullptr,res),chars=0;
+ constexpr DWORD flags=CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF;
+ if(bytes&&CryptBinaryToStringW(bytes,size,flags,nullptr,&chars)){
+  wstring data=L"data:video/mp4;base64,";
+  auto offset=data.size();data.resize(offset+chars);
+  if(CryptBinaryToStringW(bytes,size,flags,data.data()+offset,&chars)&&
+     SUCCEEDED(ui->PostWebMessageAsString(data.c_str())))return;
+ }
+ ui->ExecuteScript(L"finishIntro('error')",nullptr);
+}
 void message(wstring s){
+ if(s==L"startup0"||s==L"startup1"){
+  introEnabled=s.back()=='1';
+  ofstream(root/"startup.txt")<<introEnabled<<" "<<introVolume;
+  return;
+ }
+ if(s.starts_with(L"introvol")&&s.size()>8&&s.size()<=11&&s.find_first_not_of(L"0123456789",8)==wstring::npos){
+  introVolume=clamp(stoi(s.substr(8)),0,100);
+  ofstream(root/"startup.txt")<<introEnabled<<" "<<introVolume;
+  return;
+ }
+ if(s.starts_with(L"intro:")){
+  if(s!=L"intro:playing"){
+   intro=false;layout();InvalidateRect(win,nullptr,TRUE);
+  }
+  if(testing)wofstream(root/"intro.log",ios::app)<<GetTickCount64()<<L" "<<s<<L" "<<intro<<endl;
+  return;
+ }
  if(s.starts_with(L"glow")&&s.size()>=7&&s.size()<=9&&s[4]>='0'&&s[4]<='1'&&
     (s[5]=='0'||s[5]=='1')&&s.find_first_not_of(L"0123456789",6)==wstring::npos){
   auto& h=halos[s[4]-'0'];
@@ -118,7 +158,15 @@ void message(wstring s){
  }
  if(s==L"ready"){
   syncUI();
+  startIntro();
   if(testing){
+   SetTimer(win,75,3000,[](HWND,UINT,UINT_PTR,DWORD){
+    ui->ExecuteScript(L"JSON.stringify([introVideo.src.length,introVideo.currentTime,introVideo.readyState,introVideo.error?.message,introVideo.paused,document.visibilityState])",
+     Callback<ICoreWebView2ExecuteScriptCompletedHandler>([](HRESULT,LPCWSTR result){
+      if(result)wofstream(root/"intro.log",ios::app)<<result<<endl;
+      return S_OK;
+     }).Get());
+   });
    ofstream(root/"options.log",ios::app)<<volume<<" "<<soundEnabled<<" "<<(prefs[2]=='4'&&customColor==L"000000")<<endl;
    ui->ExecuteScript(LR"(go(1);go(2);
     const picker=document.querySelector('input[type=color]'),slider=document.querySelector('input[type=range]');
@@ -223,6 +271,8 @@ void initShell(){
  ComPtr<ICoreWebView2Settings> settings;ui->get_Settings(&settings);
  ComPtr<ICoreWebView2Settings9> regions;
  if(SUCCEEDED(settings.As(&regions)))regions->put_IsNonClientRegionSupportEnabled(TRUE);
+ ComPtr<ICoreWebView2Controller2> shellController;
+ if(SUCCEEDED(c[0].As(&shellController)))shellController->put_DefaultBackgroundColor({255,0,0,0});
  settings->put_IsZoomControlEnabled(FALSE);settings->put_AreDefaultContextMenusEnabled(FALSE);
  auto res=FindResource(nullptr,MAKEINTRESOURCE(1),RT_RCDATA);
  auto data=(char*)LockResource(LoadResource(nullptr,res));int n=SizeofResource(nullptr,res);
@@ -233,14 +283,48 @@ HRESULT error(){
  MessageBox(win,L"Не удалось запустить WebView2. Установите или обновите Microsoft Edge WebView2 Runtime.",L"FunPay Desktop",MB_ICONERROR);
  PostQuitMessage(1);return S_OK;
 }
+bool runtimeAttempted=false;
+void start(int i);
+bool installRuntime(){
+ if(runtimeAttempted)return false;
+ runtimeAttempted=true;
+ SetWindowText(win,L"FunPay Desktop — установка WebView2, подождите…");
+ thread([](){
+  bool ok=false;
+  try{
+   auto res=FindResourceW(nullptr,MAKEINTRESOURCEW(4),RT_RCDATA);
+   auto bytes=LockResource(LoadResource(nullptr,res));auto size=SizeofResource(nullptr,res);
+   auto dir=root/L"RuntimeSetup";fs::create_directories(dir);
+   auto path=dir/L"MicrosoftEdgeWebview2Setup.exe";
+   requireOk(!!ofstream(path,ios::binary).write((const char*)bytes,size));
+   wstring command=L"\""+path.wstring()+L"\" /silent /install";
+   STARTUPINFO si{sizeof(si)};PROCESS_INFORMATION pi{};
+   requireOk(CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,dir.c_str(),&si,&pi));
+   CloseHandle(pi.hThread);WaitForSingleObject(pi.hProcess,INFINITE);CloseHandle(pi.hProcess);
+   LPWSTR version=nullptr;
+   ok=SUCCEEDED(GetAvailableCoreWebView2BrowserVersionString(nullptr,&version))&&version;
+   CoTaskMemFree(version);
+  }catch(...){}
+  PostMessage(win,WM_APP+10,ok,0);
+ }).detach();
+ return true;
+}
 void start(int i){
+ if(!i&&!runtimeAttempted){
+  LPWSTR version=nullptr;
+  HRESULT status=GetAvailableCoreWebView2BrowserVersionString(nullptr,&version);
+  bool missing=FAILED(status)||!version;CoTaskMemFree(version);
+  if(missing&&installRuntime())return;
+ }
  auto opts=Make<CoreWebView2EnvironmentOptions>();
  opts->put_AreBrowserExtensionsEnabled(i);
+ if(!i)opts->put_AdditionalBrowserArguments(L"--autoplay-policy=no-user-gesture-required");
  auto hr=CreateCoreWebView2EnvironmentWithOptions(nullptr,(root/(i?"Browser":"Interface")).c_str(),opts.Get(),
  Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([i](HRESULT hr,ICoreWebView2Environment* env){
   if(!env)return error();
   if(!i)initToast(env);
-  auto result=env->CreateCoreWebView2Controller(win,Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+  if(i)siteHost=CreateWindowEx(0,L"STATIC",L"",WS_CHILD|WS_CLIPCHILDREN,0,0,1,1,win,nullptr,GetModuleHandle(nullptr),nullptr);
+  auto result=env->CreateCoreWebView2Controller(i?siteHost:win,Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
   [i](HRESULT hr,ICoreWebView2Controller* ctrl){
    if(!ctrl)return error();
    c[i]=ctrl;layout();
@@ -253,12 +337,17 @@ void start(int i){
 }
 LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
  switch(m){
+ case WM_APP+10:
+  SetWindowText(win,L"FunPay Desktop");
+  if(w)start(0);
+  else{MessageBox(win,L"Не удалось установить WebView2. Проверьте подключение к интернету и запустите приложение снова.",L"FunPay Desktop",MB_ICONERROR);PostMessage(win,WM_CLOSE,0,0);}
+  return 0;
  case WM_WINDOWPOSCHANGED:{
   auto result=DefWindowProc(h,m,w,l);syncFrameGlow(h);return result;
  }
  case WM_NCLBUTTONDBLCLK:if(w==HTCAPTION){ShowWindow(h,IsZoomed(h)?SW_RESTORE:SW_MAXIMIZE);return 0;}break;
  case WM_ERASEBKGND:{
-  auto rgb=windowRgb();
+  auto rgb=intro?0:windowRgb();
   RECT r;GetClientRect(h,&r);auto brush=CreateSolidBrush(RGB(rgb>>16,rgb>>8,rgb));
   auto dc=(HDC)w;
   FillRect(dc,&r,brush);DeleteObject(brush);return 1;
@@ -301,6 +390,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int show){
  root=testing?fs::current_path()/"test-profile":fs::path(_wgetenv(L"LOCALAPPDATA"))/"FunPay Desktop";
  fs::create_directories(root);
  ifstream(root/"alerts.txt")>>alerts;
+ {bool on;int value;if(ifstream(root/"startup.txt")>>on>>value){introEnabled=on;introVolume=clamp(value,0,100);intro=on;}}
  {ifstream glowConfig(root/"glow.txt");
  for(auto& h:halos){
   int strength;bool on;
@@ -327,7 +417,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int show){
  SendMessage(win,WM_SETICON,ICON_BIG,(LPARAM)wc.hIcon);
  SendMessage(win,WM_SETICON,ICON_SMALL,(LPARAM)wc.hIconSm);
  if(testing)SetTimer(win,2,4500,[](HWND h,UINT,UINT_PTR,DWORD){KillTimer(h,2);if(popup){prefs[0]='0';notifyChat();}});
- ShowWindow(win,show);start(0);
+ ShowWindow(win,testing?SW_SHOWNOACTIVATE:show);start(0);
  MSG msg;while(GetMessage(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessage(&msg);}
  return (int)msg.wParam;
 }
+
